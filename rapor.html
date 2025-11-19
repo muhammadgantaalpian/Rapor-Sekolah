@@ -1,0 +1,920 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sistem Rapor Kurikulum Merdeka</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Inter Font -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7f9fb;
+        }
+        .scrollable-card {
+            max-height: 70vh;
+            overflow-y: auto;
+        }
+        /* Custom scrollbar style */
+        .scrollable-card::-webkit-scrollbar {
+            width: 8px;
+        }
+        .scrollable-card::-webkit-scrollbar-thumb {
+            background: #cbd5e1;
+            border-radius: 10px;
+        }
+        /* Styling for the printable rapor view */
+        @media print {
+            body { background-color: white; margin: 0; }
+            .no-print { display: none; }
+            .rapor-container {
+                width: 100%;
+                padding: 20px;
+                border: none;
+                box-shadow: none;
+            }
+            header { display: none; }
+            .rapor-header h1, .rapor-header p { color: black !important; }
+        }
+    </style>
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, collection, query, getDocs, writeBatch, deleteDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Non-exportable, globally accessible variables for the app's state
+        window.app = null;
+        window.db = null;
+        window.auth = null;
+        window.currentUserId = null;
+        window.isAuthReady = false;
+
+        // Data Models
+        window.classes = [];
+        window.students = [];
+        window.subjects = [];
+        window.assessments = {}; // Key: studentId-subjectId, Value: {score, description} (Mapel)
+        window.p5Assessments = {}; // Key: studentId-p5ProjectId, Value: {score, description} (P5)
+        window.p5Projects = [ // Default P5 Projects (Static for simplicity, can be moved to Firestore)
+            { id: 'bhineka_tunggal_ika', name: 'Bhinneka Tunggal Ika' },
+            { id: 'gaya_hidup_berkelanjutan', name: 'Gaya Hidup Berkelanjutan' }
+        ];
+
+        // View State
+        window.currentView = 'dashboard'; // 'dashboard', 'input', 'p5_input', 'rapor_view', 'admin'
+        window.selectedSubjectId = null;
+        window.selectedClassId = null;
+        window.selectedP5ProjectId = 'bhineka_tunggal_ika'; // Default P5
+
+        // Configuration and Setup
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+
+        // Helper to get collection ref adhering strictly to permissions
+        function getCollectionRef(collectionName) {
+            return collection(window.db, 'artifacts', appId, 'public', 'data', collectionName);
+        }
+
+        // Helper to get document ref
+        function getDocRef(collectionName, docId) {
+            return doc(window.db, 'artifacts', appId, 'public', 'data', collectionName, docId);
+        }
+
+        // Utility: Convert base64 to ArrayBuffer (for auth token)
+        function base64ToArrayBuffer(base64) {
+            const binary_string = window.atob(base64);
+            const len = binary_string.length;
+            const bytes = new Uint8Array(len);
+            for (let i = 0; i < len; i++) {
+                bytes[i] = binary_string.charCodeAt(i);
+            }
+            return bytes.buffer;
+        }
+
+        // --- FIREBASE INITIALIZATION AND AUTHENTICATION ---
+        async function initializeFirebase() {
+            // setLogLevel('debug'); // Optional debugging
+
+            try {
+                if (Object.keys(firebaseConfig).length > 0) {
+                    window.app = initializeApp(firebaseConfig);
+                    window.db = getFirestore(window.app);
+                    window.auth = getAuth(window.app);
+
+                    const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+                    onAuthStateChanged(window.auth, (user) => {
+                        window.isAuthReady = !!user;
+                        window.currentUserId = user ? user.uid : 'anonymous';
+                        console.log("Authentication state changed. User ID:", window.currentUserId);
+                        
+                        // Perbarui status pengguna di UI
+                        const userStatusEl = document.getElementById('user-status');
+                        if(userStatusEl) {
+                             userStatusEl.innerHTML = `
+                                <span class="font-bold text-gray-800">ID Pengguna:</span> ${window.currentUserId} 
+                            `;
+                        }
+
+                        // Setelah autentikasi siap, muat data
+                        if (window.currentUserId) {
+                            loadDataListeners();
+                        }
+                    });
+
+                    // Lakukan sign-in awal
+                    if (initialAuthToken) {
+                        await signInWithCustomToken(window.auth, initialAuthToken);
+                        console.log("Signed in with custom token.");
+                    } else {
+                        // Opsi fallback: Sign in anonim jika tidak ada token kustom
+                        await signInAnonymously(window.auth);
+                        console.log("Signed in anonymously.");
+                    }
+                } else {
+                    console.error("Firebase Config tidak ditemukan.");
+                    document.getElementById('app').innerHTML = `<p class="text-red-600 p-8">Kesalahan: Konfigurasi Firebase tidak ditemukan. Mohon pastikan variabel lingkungan __firebase_config sudah tersedia.</p>`;
+                }
+            } catch (error) {
+                console.error("Kesalahan inisialisasi Firebase:", error);
+                document.getElementById('app').innerHTML = `<p class="text-red-600 p-8">Kesalahan Inisialisasi: ${error.message}</p>`;
+            }
+        }
+
+        // --- INITIAL DATA SEEDING (Untuk kemudahan penggunaan pertama kali) ---
+        async function seedInitialData() {
+            if (!window.db || !window.currentUserId) return;
+
+            // Use flattened collection names to avoid permission issues
+            const classesCol = getCollectionRef('rapor_classes');
+            const subjectsCol = getCollectionRef('rapor_subjects');
+            const studentsCol = getCollectionRef('rapor_students');
+
+            try {
+                // Cek apakah data sudah ada
+                const existingClasses = await getDocs(classesCol);
+                if (!existingClasses.empty) {
+                    console.log("Data awal sudah ada. Seeding dilewati.");
+                    return;
+                }
+
+                console.log("Melakukan seeding data awal...");
+                const batch = writeBatch(window.db);
+
+                // 1. Kelas
+                batch.set(doc(classesCol, 'VII-A'), { id: 'VII-A', name: 'VII A', homeroomTeacherId: 'GURU_WALI_KELAS_A' });
+                batch.set(doc(classesCol, 'VIII-B'), { id: 'VIII-B', name: 'VIII B', homeroomTeacherId: 'GURU_WALI_KELAS_B' });
+
+                // 2. Mata Pelajaran (Asumsikan Anda mengajarkan Matematika di VII-A)
+                const subjectsData = [
+                    { id: 'math', name: 'Matematika', teacherId: window.currentUserId }, // Anda sebagai guru Math
+                    { id: 'indonesian', name: 'Bahasa Indonesia', teacherId: 'teacher-A' },
+                    { id: 'ipa', name: 'Ilmu Pengetahuan Alam', teacherId: 'teacher-B' },
+                ];
+                subjectsData.forEach(sub => {
+                    batch.set(doc(subjectsCol, sub.id), { id: sub.id, name: sub.name, teacherId: sub.teacherId });
+                });
+
+                // 3. Siswa
+                const studentsData = [
+                    { id: 'S001', name: 'Budi Santoso', classId: 'VII-A', nisn: '1001' },
+                    { id: 'S002', name: 'Citra Dewi', classId: 'VII-A', nisn: '1002' },
+                    { id: 'S003', name: 'Doni Pratama', classId: 'VIII-B', nisn: '2001' },
+                    { id: 'S004', name: 'Eka Lestari', classId: 'VIII-B', nisn: '2002' },
+                ];
+                studentsData.forEach(student => {
+                    batch.set(doc(studentsCol, student.id), student);
+                });
+
+                await batch.commit();
+                console.log("Seeding data awal selesai. Silakan cek Dasbor.");
+            } catch (e) {
+                console.error("Error seeding data: ", e);
+            }
+        }
+
+        // --- DATA LISTENERS ---
+        function loadDataListeners() {
+            if (!window.db || !window.isAuthReady) return;
+
+            // Pastikan data awal ada
+            seedInitialData();
+
+            // Helper for snapshots with error handling
+            const safeSnapshot = (colName, callback) => {
+                onSnapshot(getCollectionRef(colName), (snapshot) => {
+                    callback(snapshot);
+                }, (error) => {
+                    console.error(`Error watching ${colName}:`, error);
+                    if (error.code === 'permission-denied') {
+                        showStatusMessage(`Akses ditolak ke koleksi ${colName}. Mohon refresh atau hubungi admin.`, 'error');
+                    }
+                });
+            };
+
+            // Listener untuk Kelas
+            safeSnapshot('rapor_classes', (snapshot) => {
+                window.classes = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                renderApp();
+            });
+
+            // Listener untuk Siswa
+            safeSnapshot('rapor_students', (snapshot) => {
+                window.students = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                renderApp();
+            });
+
+            // Listener untuk Mata Pelajaran
+            safeSnapshot('rapor_subjects', (snapshot) => {
+                window.subjects = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                renderApp();
+            });
+
+            // Listener untuk Penilaian Mapel (Assessments)
+            safeSnapshot('rapor_assessments', (snapshot) => {
+                window.assessments = {};
+                snapshot.docs.forEach(doc => {
+                    const data = doc.data();
+                    const key = `${data.studentId}-${data.subjectId}`;
+                    window.assessments[key] = data;
+                });
+                renderApp();
+            });
+            
+            // Listener untuk Penilaian P5 (P5 Assessments)
+            safeSnapshot('rapor_p5_assessments', (snapshot) => {
+                window.p5Assessments = {};
+                snapshot.docs.forEach(doc => {
+                    const data = doc.data();
+                    const key = `${data.studentId}-${data.p5ProjectId}`;
+                    window.p5Assessments[key] = data;
+                });
+                renderApp();
+            });
+        }
+
+        // --- STATE MANAGEMENT AND RENDERING ---
+        window.changeView = (view, subjectId = null, classId = null) => {
+            window.currentView = view;
+            window.selectedSubjectId = subjectId;
+            window.selectedClassId = classId;
+            renderApp();
+        };
+        
+        window.changeP5Project = (projectId) => {
+            window.selectedP5ProjectId = projectId;
+            renderApp();
+        };
+
+        window.renderApp = () => {
+            const appEl = document.getElementById('app');
+            if (!appEl || !window.isAuthReady) return;
+
+            let html = ``;
+
+            switch (window.currentView) {
+                case 'dashboard':
+                    html = renderDashboard();
+                    break;
+                case 'input':
+                    html = renderSubjectInputForm();
+                    break;
+                case 'p5_input':
+                    html = renderP5InputForm();
+                    break;
+                case 'rapor_view':
+                    html = renderRaporView();
+                    break;
+                case 'admin':
+                    html = renderAdminView();
+                    break;
+                default:
+                    html = `<p class="text-red-500">Tampilan tidak dikenal.</p>`;
+            }
+
+            appEl.innerHTML = html;
+        };
+
+        // --- UI UTILITIES ---
+        function showStatusMessage(message, type) {
+            const container = document.getElementById('status-container');
+            if (!container) return;
+
+            const colorClass = type === 'success' ? 'bg-green-100 text-green-800 border-green-400' : 'bg-red-100 text-red-800 border-red-400';
+            const html = `
+                <div id="status-message" class="p-4 border rounded-lg ${colorClass} mb-4">
+                    ${message}
+                </div>
+            `;
+            container.innerHTML = html;
+            setTimeout(() => {
+                const el = document.getElementById('status-message');
+                if(el) el.remove();
+            }, 5000);
+        }
+
+        // --- RENDER FUNCTIONS ---
+        function renderDashboard() {
+            const userId = window.currentUserId;
+            // Filter mata pelajaran yang diajar oleh guru ini
+            const teacherSubjects = window.subjects.filter(s => s.teacherId === userId);
+            
+            let html = `
+                <h2 class="text-3xl font-bold mb-6 text-gray-800">Dasbor Guru Mata Pelajaran</h2>
+                <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+            `;
+
+            if (teacherSubjects.length === 0) {
+                html += `
+                    <div class="col-span-full p-6 bg-yellow-100 border border-yellow-400 rounded-xl">
+                        <p class="text-yellow-800">Anda belum ditugaskan ke mata pelajaran manapun. ID Pengguna Anda adalah: <code class="font-mono bg-yellow-200 px-1 rounded">${userId}</code>. Silakan gunakan **Tampilan Admin** untuk menugaskan subjek ke ID Pengguna Anda.</p>
+                    </div>
+                `;
+            }
+
+            // Group subjects by class
+            const classesInvolved = window.classes;
+
+            classesInvolved.forEach(cl => {
+                 teacherSubjects.forEach(subject => {
+                    html += `
+                        <div class="bg-white p-6 rounded-xl shadow-lg border border-gray-100 hover:shadow-xl transition duration-300">
+                            <p class="text-sm font-semibold text-indigo-600 mb-1">${subject.name}</p>
+                            <h3 class="text-xl font-bold text-gray-900 mb-4">Kelas ${cl.name}</h3>
+                            <button onclick="changeView('input', '${subject.id}', '${cl.id}')" 
+                                class="w-full bg-indigo-600 text-white py-2 rounded-lg font-semibold hover:bg-indigo-700 transition">
+                                Input Nilai Mapel
+                            </button>
+                        </div>
+                    `;
+                 });
+            });
+
+            html += `</div>`;
+            return html;
+        }
+
+        function renderSubjectInputForm() {
+            const subject = window.subjects.find(s => s.id === window.selectedSubjectId);
+            const className = window.classes.find(c => c.id === window.selectedClassId)?.name || 'N/A';
+            const studentsInClass = window.students.filter(s => s.classId === window.selectedClassId).sort((a, b) => a.name.localeCompare(b.name));
+
+            if (!subject) return `<p class="text-red-500">Mata pelajaran tidak ditemukan.</p>`;
+
+            let studentRows = studentsInClass.map(student => {
+                const key = `${student.id}-${subject.id}`;
+                const assessment = window.assessments[key] || { score: '', description: '' };
+                
+                return `
+                    <tr class="border-b hover:bg-gray-50 transition duration-150">
+                        <td class="p-4 whitespace-nowrap font-medium text-gray-900">${student.name}</td>
+                        <td class="p-2">
+                            <select id="score-${student.id}" 
+                                class="w-full p-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 bg-white">
+                                <option value="" ${assessment.score === '' ? 'selected' : ''}>Pilih Level</option>
+                                <option value="Sangat Baik" ${assessment.score === 'Sangat Baik' ? 'selected' : ''}>Sangat Baik</option>
+                                <option value="Baik" ${assessment.score === 'Baik' ? 'selected' : ''}>Baik</option>
+                                <option value="Cukup" ${assessment.score === 'Cukup' ? 'selected' : ''}>Cukup</option>
+                                <option value="Perlu Bimbingan" ${assessment.score === 'Perlu Bimbingan' ? 'selected' : ''}>Perlu Bimbingan</option>
+                            </select>
+                        </td>
+                        <td class="p-2">
+                            <textarea id="desc-${student.id}" 
+                                rows="3" 
+                                placeholder="Deskripsi Capaian Kompetensi (Contoh: Menunjukkan penguasaan yang sangat baik...)"
+                                class="w-full p-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">${assessment.description}</textarea>
+                        </td>
+                        <td class="p-2 text-center">
+                            <button onclick="handleSaveAssessment('${student.id}', '${subject.id}', 'rapor_assessments')" 
+                                class="bg-green-500 text-white p-2 rounded-lg text-sm hover:bg-green-600 transition">
+                                Simpan
+                            </button>
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+
+            return `
+                <h2 class="text-3xl font-bold mb-2 text-gray-800">Input Penilaian Mata Pelajaran</h2>
+                <h3 class="text-xl text-indigo-600 mb-6">${subject.name} - Kelas ${className}</h3>
+                
+                <div class="bg-white p-6 rounded-xl shadow-lg scrollable-card">
+                    <table class="min-w-full divide-y divide-gray-200">
+                        <thead class="bg-gray-50 sticky top-0 z-10">
+                            <tr>
+                                <th class="p-4 text-left text-xs font-medium text-gray-500 uppercase tracking-wider w-1/4">Nama Siswa</th>
+                                <th class="p-4 text-left text-xs font-medium text-gray-500 uppercase tracking-wider w-1/6">Level Capaian</th>
+                                <th class="p-4 text-left text-xs font-medium text-gray-500 uppercase tracking-wider w-1/2">Deskripsi Capaian</th>
+                                <th class="p-4 text-left text-xs font-medium text-gray-500 uppercase tracking-wider w-1/12">Aksi</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-gray-200">
+                            ${studentRows}
+                        </tbody>
+                    </table>
+                </div>
+
+                <div class="mt-6">
+                    <button onclick="changeView('dashboard')" 
+                        class="bg-gray-500 text-white px-4 py-2 rounded-lg font-semibold hover:bg-gray-600 transition">
+                        &larr; Kembali ke Dasbor
+                    </button>
+                </div>
+            `;
+        }
+        
+        function renderP5InputForm() {
+            const userId = window.currentUserId;
+            const project = window.p5Projects.find(p => p.id === window.selectedP5ProjectId);
+            
+            // Asumsi semua guru memiliki akses input P5 untuk semua kelas
+            const classesInvolved = window.classes;
+
+            let classTabs = classesInvolved.map(cl => `
+                <button onclick="changeView('p5_input', null, '${cl.id}')"
+                    class="px-4 py-2 rounded-t-lg font-semibold transition ${window.selectedClassId === cl.id ? 'bg-indigo-600 text-white' : 'bg-gray-200 text-gray-700 hover:bg-gray-300'}">
+                    Kelas ${cl.name}
+                </button>
+            `).join('');
+            
+            if (!window.selectedClassId && classesInvolved.length > 0) {
+                window.selectedClassId = classesInvolved[0].id;
+            }
+
+            const studentsInClass = window.students.filter(s => s.classId === window.selectedClassId).sort((a, b) => a.name.localeCompare(b.name));
+            
+            let studentRows = studentsInClass.map(student => {
+                const key = `${student.id}-${project.id}`;
+                const assessment = window.p5Assessments[key] || { score: '', description: '' };
+                
+                return `
+                    <tr class="border-b hover:bg-gray-50 transition duration-150">
+                        <td class="p-4 whitespace-nowrap font-medium text-gray-900">${student.name}</td>
+                        <td class="p-2">
+                            <select id="p5-score-${student.id}" 
+                                class="w-full p-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 bg-white">
+                                <option value="" ${assessment.score === '' ? 'selected' : ''}>Pilih Level</option>
+                                <option value="Mulai Berkembang" ${assessment.score === 'Mulai Berkembang' ? 'selected' : ''}>Mulai Berkembang</option>
+                                <option value="Sedang Berkembang" ${assessment.score === 'Sedang Berkembang' ? 'selected' : ''}>Sedang Berkembang</option>
+                                <option value="Berkembang Sesuai Harapan" ${assessment.score === 'Berkembang Sesuai Harapan' ? 'selected' : ''}>Berkembang Sesuai Harapan</option>
+                                <option value="Sangat Berkembang" ${assessment.score === 'Sangat Berkembang' ? 'selected' : ''}>Sangat Berkembang</option>
+                            </select>
+                        </td>
+                        <td class="p-2">
+                            <textarea id="p5-desc-${student.id}" 
+                                rows="3" 
+                                placeholder="Deskripsi Pencapaian Proyek"
+                                class="w-full p-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">${assessment.description}</textarea>
+                        </td>
+                        <td class="p-2 text-center">
+                            <button onclick="handleSaveAssessment('${student.id}', '${project.id}', 'rapor_p5_assessments')" 
+                                class="bg-purple-500 text-white p-2 rounded-lg text-sm hover:bg-purple-600 transition">
+                                Simpan P5
+                            </button>
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+            
+            let projectSelector = window.p5Projects.map(p => `
+                <option value="${p.id}" ${p.id === window.selectedP5ProjectId ? 'selected' : ''}>${p.name}</option>
+            `).join('');
+
+            return `
+                <h2 class="text-3xl font-bold mb-2 text-gray-800">Input Penilaian Projek P5</h2>
+                <div class="mb-4">
+                    <label for="p5-project-select" class="font-semibold text-gray-700">Pilih Projek:</label>
+                    <select id="p5-project-select" onchange="changeP5Project(this.value)"
+                        class="p-2 border border-gray-300 rounded-lg focus:ring-purple-500 focus:border-purple-500 bg-white ml-2">
+                        ${projectSelector}
+                    </select>
+                </div>
+                
+                <div class="flex space-x-1 mb-4">
+                    ${classTabs}
+                </div>
+                
+                <h3 class="text-xl text-purple-600 mb-6">${project.name} - Kelas ${classesInvolved.find(c => c.id === window.selectedClassId)?.name || 'Pilih Kelas'}</h3>
+                
+                <div class="bg-white p-6 rounded-xl shadow-lg scrollable-card">
+                    <table class="min-w-full divide-y divide-gray-200">
+                        <thead class="bg-gray-50 sticky top-0 z-10">
+                            <tr>
+                                <th class="p-4 text-left text-xs font-medium text-gray-500 uppercase tracking-wider w-1/4">Nama Siswa</th>
+                                <th class="p-4 text-left text-xs font-medium text-gray-500 uppercase tracking-wider w-1/6">Level Capaian P5</th>
+                                <th class="p-4 text-left text-xs font-medium text-gray-500 uppercase tracking-wider w-1/2">Deskripsi Capaian</th>
+                                <th class="p-4 text-left text-xs font-medium text-gray-500 uppercase tracking-wider w-1/12">Aksi</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-gray-200">
+                            ${studentRows}
+                        </tbody>
+                    </table>
+                </div>
+            `;
+        }
+
+        window.renderAdminView = () => {
+            return `
+                <h2 class="text-3xl font-bold mb-6 text-gray-800">Panel Administrasi (Setup Data)</h2>
+                <p class="text-sm text-red-500 mb-4">Peringatan: Fungsi ini hanya untuk setup data awal seperti Kelas, Siswa, dan Mata Pelajaran. Semua data akan disimpan di koleksi publik Firestore.</p>
+
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+                    ${renderAdminForm('Kelas', 'classId', 'VII-C', 'Nama Kelas', 'addClass', 'rapor_classes')}
+                    ${renderAdminForm('Mata Pelajaran', 'subjectId', 'seni_budaya', 'Nama Mapel', 'addSubject', 'rapor_subjects', true)}
+                    ${renderAdminForm('Siswa', 'studentId', 'S005', 'Nama Siswa', 'addStudent', 'rapor_students', false, true)}
+                </div>
+
+                <h3 class="text-2xl font-semibold mt-8 mb-4">Data Terkini</h3>
+                <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                    ${renderDataTable('Kelas', window.classes, ['id', 'name', 'homeroomTeacherId'])}
+                    ${renderDataTable('Mata Pelajaran', window.subjects, ['id', 'name', 'teacherId'])}
+                    ${renderDataTable('Siswa', window.students, ['id', 'name', 'classId', 'nisn'])}
+                </div>
+            `;
+        };
+        
+        function renderAdminForm(title, idField, idPlaceholder, namePlaceholder, actionId, collectionName, withTeacherId = false, withClassId = false) {
+            let extraFields = '';
+            if (withTeacherId) {
+                const currentTeacher = window.currentUserId;
+                extraFields = `
+                    <label class="block mb-2 text-sm font-medium text-gray-700">ID Guru Pengampu:</label>
+                    <input type="text" id="${actionId}TeacherId" value="${currentTeacher}" placeholder="Contoh: ${currentTeacher}" 
+                        class="w-full p-2 border border-gray-300 rounded-lg mb-4 focus:ring-indigo-500" required>
+                `;
+            }
+            if (withClassId) {
+                let classOptions = window.classes.map(c => `<option value="${c.id}">${c.name} (${c.id})</option>`).join('');
+                extraFields += `
+                    <label class="block mb-2 text-sm font-medium text-gray-700">Kelas:</label>
+                    <select id="${actionId}ClassId" class="w-full p-2 border border-gray-300 rounded-lg mb-4 focus:ring-indigo-500" required>
+                        <option value="">-- Pilih Kelas --</option>
+                        ${classOptions}
+                    </select>
+                    <label class="block mb-2 text-sm font-medium text-gray-700">NISN (jika Siswa):</label>
+                    <input type="text" id="${actionId}NISN" placeholder="Contoh: 3001" 
+                        class="w-full p-2 border border-gray-300 rounded-lg mb-4 focus:ring-indigo-500">
+                `;
+            }
+            
+            return `
+                <div class="bg-gray-50 p-6 rounded-xl border border-gray-200">
+                    <h4 class="text-xl font-semibold mb-4 text-indigo-700">Tambah ${title} Baru</h4>
+                    <form onsubmit="handleAdminSave(event, '${collectionName}', '${actionId}')">
+                        <label class="block mb-2 text-sm font-medium text-gray-700">${title} ID (Unik):</label>
+                        <input type="text" id="${actionId}Id" placeholder="Contoh: ${idPlaceholder}" 
+                            class="w-full p-2 border border-gray-300 rounded-lg mb-4 focus:ring-indigo-500" required>
+                        
+                        <label class="block mb-2 text-sm font-medium text-gray-700">Nama ${title}:</label>
+                        <input type="text" id="${actionId}Name" placeholder="Contoh: ${namePlaceholder}" 
+                            class="w-full p-2 border border-gray-300 rounded-lg mb-4 focus:ring-indigo-500" required>
+                        
+                        ${extraFields}
+                        
+                        <button type="submit" class="w-full bg-indigo-600 text-white py-2 rounded-lg font-semibold hover:bg-indigo-700 transition">
+                            Tambah ${title}
+                        </button>
+                    </form>
+                </div>
+            `;
+        }
+        
+        function renderDataTable(title, data, fields) {
+            const rows = data.slice(0, 5).map(item => {
+                const cellData = fields.map(field => `
+                    <td class="p-2 text-sm text-gray-600 truncate max-w-[100px]">${item[field] || '-'}</td>
+                `).join('');
+                return `<tr>${cellData}</tr>`;
+            }).join('');
+            
+            const headers = fields.map(field => `
+                <th class="p-2 text-left text-xs font-medium text-gray-500 uppercase truncate">${field}</th>
+            `).join('');
+
+            return `
+                <div class="bg-white p-4 rounded-xl shadow-sm border border-gray-100">
+                    <h4 class="font-bold mb-3">${title} (${data.length} Total)</h4>
+                    <div class="overflow-x-auto">
+                        <table class="min-w-full divide-y divide-gray-200">
+                            <thead class="bg-gray-50"><tr>${headers}</tr></thead>
+                            <tbody class="divide-y divide-gray-200">${rows}</tbody>
+                        </table>
+                    </div>
+                    <p class="text-xs italic mt-2 text-gray-500">Menampilkan 5 data pertama.</p>
+                </div>
+            `;
+        }
+
+        function renderRaporView() {
+            const classesOptions = window.classes.map(c => `
+                <option value="${c.id}" ${window.selectedClassId === c.id ? 'selected' : ''}>Kelas ${c.name}</option>
+            `).join('');
+            
+            const classData = window.classes.find(c => c.id === window.selectedClassId);
+            const homeroomTeacher = classData ? window.currentUserId : 'N/A'; 
+            
+            let studentsInClass = [];
+            if (window.selectedClassId) {
+                 studentsInClass = window.students.filter(s => s.classId === window.selectedClassId).sort((a, b) => a.name.localeCompare(b.name));
+            } else if (window.classes.length > 0) {
+                 window.selectedClassId = window.classes[0].id;
+                 studentsInClass = window.students.filter(s => s.classId === window.selectedClassId).sort((a, b) => a.name.localeCompare(b.name));
+            }
+
+            let studentOptions = studentsInClass.map(s => `
+                <option value="${s.id}">${s.name}</option>
+            `).join('');
+            
+            const selectedStudentId = document.getElementById('rapor-student-select')?.value || (studentsInClass.length > 0 ? studentsInClass[0].id : null);
+            const student = window.students.find(s => s.id === selectedStudentId);
+
+            let raporContent = '';
+
+            if (student) {
+                raporContent = generateRaporContent(student, classData, homeroomTeacher);
+            } else if (window.selectedClassId) {
+                 raporContent = '<p class="text-center p-8 text-gray-500">Silakan pilih salah satu siswa dari kelas ini untuk melihat Rapor.</p>';
+            } else {
+                 raporContent = '<p class="text-center p-8 text-gray-500">Silakan pilih Kelas dan Siswa.</p>';
+            }
+
+            return `
+                <h2 class="text-3xl font-bold mb-4 text-gray-800 no-print">Tampilan Rapor Siswa</h2>
+                <div class="bg-white p-6 rounded-xl shadow-md mb-6 no-print">
+                    <div class="flex flex-wrap items-end space-x-4">
+                        <div>
+                            <label for="rapor-class-select" class="block text-sm font-medium text-gray-700">Pilih Kelas:</label>
+                            <select id="rapor-class-select" onchange="changeView('rapor_view', null, this.value)"
+                                class="p-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 bg-white">
+                                <option value="">-- Pilih Kelas --</option>
+                                ${classesOptions}
+                            </select>
+                        </div>
+                        <div>
+                            <label for="rapor-student-select" class="block text-sm font-medium text-gray-700">Pilih Siswa:</label>
+                            <select id="rapor-student-select" onchange="renderApp()"
+                                class="p-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 bg-white">
+                                <option value="">-- Pilih Siswa --</option>
+                                ${studentOptions}
+                            </select>
+                        </div>
+                        <button onclick="window.print()" class="bg-blue-600 text-white px-4 py-2 rounded-lg font-semibold hover:bg-blue-700 transition">
+                            Cetak Rapor
+                        </button>
+                    </div>
+                </div>
+
+                <div id="rapor-output" class="bg-white rapor-container p-6 rounded-xl shadow-2xl border border-gray-200">
+                    ${raporContent}
+                </div>
+            `;
+        }
+
+        function generateRaporContent(student, classData, homeroomTeacher) {
+            // Safeguard if classData is undefined (data not loaded yet or deleted)
+            if (!classData) {
+                return `
+                    <div class="text-center p-10 text-red-600">
+                        <p class="font-bold">Data Kelas Tidak Ditemukan</p>
+                        <p class="text-sm">Mohon pastikan data kelas sudah dimuat dengan benar atau refresh halaman.</p>
+                    </div>
+                `;
+            }
+
+            const subjectAssessments = window.subjects.map(subject => {
+                const key = `${student.id}-${subject.id}`;
+                const assessment = window.assessments[key] || { score: 'Belum Dinilai', description: 'Belum ada deskripsi capaian dari guru pengampu.' };
+                return { ...subject, ...assessment };
+            }).sort((a, b) => a.name.localeCompare(b.name));
+
+            const p5Assessments = window.p5Projects.map(project => {
+                const key = `${student.id}-${project.id}`;
+                const assessment = window.p5Assessments[key] || { score: 'Belum Dinilai', description: 'Belum ada deskripsi capaian Proyek.' };
+                return { ...project, ...assessment };
+            });
+
+            let subjectRows = subjectAssessments.map((item, index) => `
+                <tr class="border-b">
+                    <td class="p-2 text-center">${index + 1}</td>
+                    <td class="p-2 font-semibold">${item.name}</td>
+                    <td class="p-2 text-center">${item.score}</td>
+                    <td class="p-2 text-sm">${item.description}</td>
+                </tr>
+            `).join('');
+            
+            let p5Rows = p5Assessments.map((item, index) => `
+                <div class="mb-4 p-4 border rounded-lg bg-gray-50">
+                    <h4 class="font-bold text-lg text-purple-700 mb-2">Projek ${index + 1}: ${item.name}</h4>
+                    <p class="mb-1"><span class="font-semibold">Level Capaian:</span> ${item.score}</p>
+                    <p class="text-sm"><span class="font-semibold">Deskripsi:</span> ${item.description}</p>
+                </div>
+            `).join('');
+
+            return `
+                <div class="rapor-header text-center mb-8">
+                    <h1 class="text-3xl font-extrabold text-gray-900">LAPORAN HASIL BELAJAR PESERTA DIDIK</h1>
+                    <p class="text-xl font-semibold text-gray-700">Kurikulum Merdeka</p>
+                    <p class="mt-2 text-sm">Tahun Pelajaran: 2024/2025 | Semester: Ganjil</p>
+                </div>
+
+                <div class="flex justify-between text-sm mb-6 border p-4 rounded-lg bg-indigo-50/50">
+                    <div>
+                        <p><strong>Nama Siswa:</strong> ${student.name}</p>
+                        <p><strong>NISN:</strong> ${student.nisn || '-'}</p>
+                    </div>
+                    <div>
+                        <p><strong>Kelas:</strong> ${classData.name}</p>
+                        <p><strong>Wali Kelas ID:</strong> ${classData.homeroomTeacherId}</p>
+                    </div>
+                </div>
+
+                <!-- Bagian Nilai Mata Pelajaran -->
+                <h3 class="text-2xl font-bold mb-4 text-indigo-700">A. Mata Pelajaran</h3>
+                <div class="overflow-x-auto mb-8 border rounded-lg">
+                    <table class="min-w-full divide-y divide-gray-200">
+                        <thead class="bg-indigo-100">
+                            <tr>
+                                <th class="p-2 text-center text-xs font-bold text-gray-600 uppercase w-1/12">No</th>
+                                <th class="p-2 text-left text-xs font-bold text-gray-600 uppercase w-1/4">Mata Pelajaran</th>
+                                <th class="p-2 text-center text-xs font-bold text-gray-600 uppercase w-1/6">Capaian</th>
+                                <th class="p-2 text-left text-xs font-bold text-gray-600 uppercase w-1/2">Deskripsi Capaian Kompetensi</th>
+                            </tr>
+                        </thead>
+                        <tbody>${subjectRows}</tbody>
+                    </table>
+                </div>
+
+                <!-- Bagian Projek P5 -->
+                <h3 class="text-2xl font-bold mb-4 text-purple-700">B. Projek Penguatan Profil Pelajar Pancasila (P5)</h3>
+                <div class="space-y-4">
+                    ${p5Rows}
+                </div>
+                
+                <!-- Tanda Tangan -->
+                <div class="mt-16 flex justify-between text-center text-sm">
+                    <div>
+                        <p>Mengetahui,</p>
+                        <p>Orang Tua/Wali</p>
+                        <br><br><br>
+                        <p>( .................... )</p>
+                    </div>
+                    <div>
+                        <p>Jakarta, ${new Date().toLocaleDateString('id-ID', {day: 'numeric', month: 'long', year: 'numeric'})}</p>
+                        <p>Wali Kelas ${classData.name}</p>
+                        <br><br><br>
+                        <p>( .................... )</p>
+                        <p>NIP. -</p>
+                    </div>
+                </div>
+            `;
+        }
+
+
+        // --- FIREBASE WRITE OPERATIONS ---
+        
+        // Save Mapel/P5 Assessment
+        window.handleSaveAssessment = async (studentId, itemId, collectionName) => {
+            const isP5 = collectionName === 'rapor_p5_assessments';
+            const scoreId = isP5 ? `p5-score-${studentId}` : `score-${studentId}`;
+            const descId = isP5 ? `p5-desc-${studentId}` : `desc-${studentId}`;
+            const saveButtonSelector = `button[onclick="handleSaveAssessment('${studentId}', '${itemId}', '${collectionName}')"]`;
+
+            const score = document.getElementById(scoreId)?.value;
+            const description = document.getElementById(descId)?.value;
+            const saveButton = document.querySelector(saveButtonSelector);
+            
+            if (!score || !description) {
+                showStatusMessage("Gagal: Level Capaian dan Deskripsi harus diisi.", 'error');
+                return;
+            }
+
+            // Use flattened collection name
+            const docRef = getDocRef(collectionName, `${studentId}-${itemId}`);
+            
+            try {
+                if (saveButton) saveButton.textContent = 'Menyimpan...';
+                
+                let data = {
+                    studentId: studentId,
+                    period: 'Semester Ganjil 2024',
+                    score: score,
+                    description: description,
+                    teacherId: window.currentUserId,
+                    timestamp: new Date().toISOString()
+                };
+                
+                if (isP5) {
+                    data.p5ProjectId = itemId;
+                    data.classId = window.selectedClassId; // P5 di-link ke kelas
+                } else {
+                    data.subjectId = itemId;
+                    data.classId = window.selectedClassId;
+                }
+
+                await setDoc(docRef, data, { merge: true });
+
+                showStatusMessage(`${isP5 ? 'Penilaian P5' : 'Penilaian Mata Pelajaran'} berhasil disimpan!`, 'success');
+            } catch (error) {
+                console.error("Kesalahan saat menyimpan penilaian:", error);
+                showStatusMessage(`Gagal menyimpan: ${error.message}`, 'error');
+            } finally {
+                if (saveButton) saveButton.textContent = isP5 ? 'Simpan P5' : 'Simpan';
+            }
+        };
+
+        // Save Admin Data
+        window.handleAdminSave = async (event, collectionName, actionId) => {
+            event.preventDefault();
+            
+            const id = document.getElementById(`${actionId}Id`)?.value;
+            const name = document.getElementById(`${actionId}Name`)?.value;
+            let data = { id, name };
+            
+            if (!id || !name) {
+                showStatusMessage("ID dan Nama harus diisi.", 'error');
+                return;
+            }
+
+            // Additional fields based on collection
+            if (collectionName === 'rapor_subjects') {
+                const teacherId = document.getElementById(`${actionId}TeacherId`)?.value;
+                data.teacherId = teacherId || 'UNASSIGNED';
+            } else if (collectionName === 'rapor_classes') {
+                data.homeroomTeacherId = document.getElementById(`${actionId}TeacherId`)?.value || 'UNASSIGNED';
+            } else if (collectionName === 'rapor_students') {
+                data.classId = document.getElementById(`${actionId}ClassId`)?.value;
+                data.nisn = document.getElementById(`${actionId}NISN`)?.value;
+                if (!data.classId) {
+                    showStatusMessage("Untuk Siswa, Kelas harus dipilih.", 'error');
+                    return;
+                }
+            }
+
+            // Use flattened collection name
+            const docRef = getDocRef(collectionName, id);
+            
+            try {
+                await setDoc(docRef, data, { merge: true });
+                showStatusMessage(`${name} berhasil ditambahkan/diperbarui di koleksi ${collectionName}.`, 'success');
+                event.target.reset(); // Clear form
+            } catch (error) {
+                console.error("Kesalahan saat menyimpan data admin:", error);
+                showStatusMessage(`Gagal menyimpan data admin: ${error.message}`, 'error');
+            }
+        };
+
+
+        // Mulai aplikasi setelah jendela dimuat
+        window.onload = initializeFirebase;
+    </script>
+</head>
+<body class="p-4 md:p-8">
+    <!-- Header Aplikasi (no-print: agar tidak ikut tercetak) -->
+    <header class="mb-8 bg-white p-6 rounded-xl shadow-md no-print">
+        <h1 class="text-4xl font-extrabold text-indigo-700">Rapor Kumer Online</h1>
+        <p class="text-gray-600 mt-1">Sistem Input Penilaian Kurikulum Merdeka Berbasis Web</p>
+        <div id="user-status" class="mt-4 text-sm text-gray-700">Memuat status pengguna...</div>
+    </header>
+    
+    <!-- Navigasi Utama (no-print) -->
+    <nav class="mb-6 no-print">
+        <div class="flex flex-wrap space-x-2 bg-gray-100 p-2 rounded-xl">
+            <button onclick="changeView('dashboard')" 
+                class="px-4 py-2 rounded-lg font-semibold transition ${window.currentView === 'dashboard' ? 'bg-indigo-600 text-white shadow-md' : 'text-gray-700 hover:bg-gray-200'}">
+                Dasbor Input Mapel
+            </button>
+            <button onclick="changeView('p5_input')" 
+                class="px-4 py-2 rounded-lg font-semibold transition ${window.currentView === 'p5_input' ? 'bg-indigo-600 text-white shadow-md' : 'text-gray-700 hover:bg-gray-200'}">
+                Input Projek P5
+            </button>
+            <button onclick="changeView('rapor_view')" 
+                class="px-4 py-2 rounded-lg font-semibold transition ${window.currentView === 'rapor_view' ? 'bg-indigo-600 text-white shadow-md' : 'text-gray-700 hover:bg-gray-200'}">
+                Lihat/Cetak Rapor
+            </button>
+            <button onclick="changeView('admin')" 
+                class="px-4 py-2 rounded-lg font-semibold transition ${window.currentView === 'admin' ? 'bg-red-500 text-white shadow-md' : 'text-gray-700 hover:bg-gray-200'}">
+                Admin (Setup Data)
+            </button>
+        </div>
+    </nav>
+
+    <!-- Kontainer Pesan Status -->
+    <div id="status-container" class="no-print"></div>
+
+    <!-- Kontainer Utama Aplikasi -->
+    <main id="app" class="p-4 bg-white rounded-xl shadow-lg">
+        <p class="text-center text-gray-500">Memuat data dan autentikasi...</p>
+        <!-- Konten akan dirender di sini oleh JavaScript -->
+    </main>
+
+    <!-- Footer: Informasi Aksesibilitas dan Fitur -->
+    <footer class="mt-8 text-center text-sm text-gray-500 no-print">
+        <p>Aplikasi ini bersifat real-time. Data disimpan dan diperbarui di Firestore secara langsung.</p>
+    </footer>
+</body>
+</html>
